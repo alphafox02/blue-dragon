@@ -183,22 +183,43 @@ impl AaCorrelator {
             return None;
         }
 
-        // Try sample phases for bit extraction, pick lowest hamming distance
-        let mut best_phase: usize = 0;
-        let mut best_hd: u32 = 33;
+        // Try sub-sample phases (0.25-sample steps at SPS=2) for bit extraction,
+        // picking lowest hamming distance with eye-opening amplitude as tie-breaker.
+        let sample_at = |pos: f32| -> f32 {
+            let idx = pos as usize;
+            let frac = pos - idx as f32;
+            if idx + 1 < demod.len() {
+                demod[idx] * (1.0 - frac) + demod[idx + 1] * frac
+            } else if idx < demod.len() {
+                demod[idx]
+            } else {
+                0.0
+            }
+        };
 
-        for phase in 0..self.sps {
+        let sub_steps = if self.sps >= 2 { 4 } else { 1 };
+        let num_phases = self.sps * sub_steps;
+        let mut best_offset: f32 = 0.0;
+        let mut best_hd: u32 = 33;
+        let mut best_eye_score: f32 = -1.0;
+
+        for p in 0..num_phases {
+            let offset = p as f32 / sub_steps as f32;
             let mut aa: u32 = 0;
+            let mut eye_score: f32 = 0.0;
             for i in 0..32 {
-                let idx = best_idx + phase + i * self.sps;
-                if idx < demod.len() && demod[idx] > 0.0 {
+                let pos = best_idx as f32 + offset + (i * self.sps) as f32;
+                let val = sample_at(pos);
+                if val > 0.0 {
                     aa |= 1u32 << i;
                 }
+                eye_score += val.abs();
             }
             let hd = (aa ^ BLE_ADV_AA).count_ones();
-            if hd < best_hd {
+            if hd < best_hd || (hd == best_hd && eye_score > best_eye_score) {
                 best_hd = hd;
-                best_phase = phase;
+                best_offset = offset;
+                best_eye_score = eye_score;
             }
         }
 
@@ -206,9 +227,10 @@ impl AaCorrelator {
             return None;
         }
 
-        // Extract bits starting at AA position with best phase
-        let bit_start = best_idx + best_phase;
-        let max_bits = (demod.len() - bit_start) / self.sps;
+        // Extract bits starting at AA position with best sub-sample phase
+        let bit_start_f = best_idx as f32 + best_offset;
+        let bit_start_int = best_idx + best_offset.floor() as usize;
+        let max_bits = (demod.len().saturating_sub(bit_start_int)) / self.sps;
 
         if max_bits < 32 + 16 {
             return None;
@@ -216,8 +238,8 @@ impl AaCorrelator {
 
         let mut bits = vec![0u8; max_bits];
         for i in 0..max_bits {
-            let idx = bit_start + i * self.sps;
-            bits[i] = if demod[idx] > 0.0 { 1 } else { 0 };
+            let val = sample_at(bit_start_f + (i * self.sps) as f32);
+            bits[i] = if val > 0.0 { 1 } else { 0 };
         }
 
         let channel = freq_to_channel(freq);
@@ -791,7 +813,7 @@ pub fn ble_adv_search(
     const HP_HALF: usize = 16;
     let mut found = Vec::new();
     let n = demod.len();
-    if n < 400 || freq < 2402 || freq > 2480 || freq % 2 != 0 {
+    if n < 192 || freq < 2402 || freq > 2480 || freq % 2 != 0 {
         return found;
     }
     let channel = freq_to_channel(freq);
@@ -1545,6 +1567,29 @@ mod tests {
 
         let noise: Vec<f32> = (0..20_000).map(|_| rnd() * 2.0).collect();
         assert!(ble_adv_search(&noise, 2426, &ts, true).is_empty());
+    }
+
+    #[test]
+    fn test_ble_adv_search_short_packet() {
+        // Short 6-byte AdvA SCAN_RSP / ADV_NONCONN_IND packet (~288 samples @ SPS=2)
+        let pdu: Vec<u8> = vec![0x42, 6, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
+        let (data, wave) = synth_adv(&pdu, 37, 0.05, 0.5);
+        let mut demod = vec![0.0f32; 16];
+        demod.extend_from_slice(&wave);
+        demod.extend_from_slice(&[0.0f32; 16]);
+        assert!(
+            demod.len() >= 192 && demod.len() < 400,
+            "expected short adv burst in [192, 400), got {}",
+            demod.len()
+        );
+        let ts = |i: usize| Timespec {
+            tv_sec: 0,
+            tv_nsec: i as u64 * 500,
+        };
+        let found = ble_adv_search(&demod, 2402, &ts, true);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].data, data);
+        assert!(found[0].crc_checked && found[0].crc_valid);
     }
 
     #[test]

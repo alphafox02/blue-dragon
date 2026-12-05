@@ -554,7 +554,7 @@ pub fn run_file(
                                 }
                             }
                         }
-                    } else if is_primary_adv(burst.freq) && burst.samples.len() >= 400 {
+                    } else if is_primary_adv(burst.freq) && burst.samples.len() >= 192 {
                         // FSK demodulation gave up on the start of the burst;
                         // advertising packets can still be inside it.
                         let raw = fsk.fm_discriminate_raw(&burst.samples);
@@ -1913,7 +1913,7 @@ fn demodulate_burst(burst: &bd_dsp::burst::Burst, fsk: &mut FskDemod) -> BurstDe
     let normal_samples = &burst.samples[burst.edr_lead_samples.min(blen)..];
     match fsk.demodulate(normal_samples) {
         Some(r) => BurstDemod::Fsk(r),
-        None if blen >= 1500 || (is_primary_adv(burst.freq) && blen >= 400) => {
+        None if blen >= 1500 || (is_primary_adv(burst.freq) && blen >= 192) => {
             BurstDemod::Raw(Some(fsk.fm_discriminate_raw(&burst.samples)))
         }
         None => BurstDemod::Raw(None),
