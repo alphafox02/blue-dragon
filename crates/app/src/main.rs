@@ -71,11 +71,11 @@ struct Cli {
     classic_address: Vec<String>,
 
     /// SDR gain in dB
-    #[arg(short = 'g', long, default_value = "60")]
+    #[arg(short = 'g', long, default_value = "60", allow_hyphen_values = true)]
     gain: f64,
 
     /// Squelch threshold in dB
-    #[arg(short = 's', long, default_value = "-45")]
+    #[arg(short = 's', long, default_value = "-45", allow_hyphen_values = true)]
     squelch: f32,
 
     /// HackRF LNA gain (dB)
@@ -90,6 +90,11 @@ struct Cli {
     /// Default is manual gain (use -g as a gain index, 0..N).
     #[arg(long)]
     sidekiq_agc: bool,
+
+    /// SoapySDR: enable hardware AGC instead of the -g gain value.
+    /// Default is manual gain (disables AGC before applying -g).
+    #[arg(long)]
+    soapy_agc: bool,
 
     /// Sidekiq: disable FPGA DC offset correction (on by default).
     /// Use for A/B comparison; normal operation should leave it on.
@@ -422,7 +427,10 @@ fn main() {
             match bd_sdr::soapysdr::list_devices() {
                 Ok(devices) => {
                     for dev in &devices {
-                        eprintln!("  soapy-{} (driver={})", dev.index, dev.driver);
+                        eprintln!(
+                            "  soapy-{} (driver={}, label={})",
+                            dev.index, dev.driver, dev.label
+                        );
                         found += 1;
                     }
                 }
@@ -639,6 +647,7 @@ fn main() {
             hackrf_lna: cli.hackrf_lna,
             hackrf_vga: cli.hackrf_vga,
             sidekiq_agc: cli.sidekiq_agc,
+            soapy_agc: cli.soapy_agc,
             sidekiq_dc_corr: !cli.sidekiq_no_dc,
             sidekiq_gpsdo: cli.sidekiq_gpsdo,
             espdr_load: cli.espdr_load,

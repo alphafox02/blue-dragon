@@ -22,6 +22,9 @@ pub struct FskResult {
 #[derive(Clone)]
 pub struct FskDemod {
     prev_sample: Complex32,
+    last_demod: f32,
+    env_sq_ewma: f32,
+    blank_run: usize,
     pos_points: Vec<f32>,
     neg_points: Vec<f32>,
     sps: usize,
@@ -44,6 +47,9 @@ impl FskDemod {
         let median_size = sps * MEDIAN_SYMBOLS;
         Self {
             prev_sample: Complex32::new(0.0, 0.0),
+            last_demod: 0.0,
+            env_sq_ewma: 0.0,
+            blank_run: 0,
             pos_points: Vec::with_capacity(median_size),
             neg_points: Vec::with_capacity(median_size),
             sps,
@@ -56,12 +62,15 @@ impl FskDemod {
     }
 
     fn needs_resample(&self) -> bool {
-        (self.resample_ratio - 1.0).abs() > 0.001
+        (self.resample_ratio - 1.0).abs() > 1e-5
     }
 
     /// Reset demodulator state
     pub fn reset(&mut self) {
         self.prev_sample = Complex32::new(0.0, 0.0);
+        self.last_demod = 0.0;
+        self.env_sq_ewma = 0.0;
+        self.blank_run = 0;
     }
 
     /// FM frequency discriminator: arg(y[n] * conj(y[n-1])) / (2*pi*kf)
@@ -79,9 +88,39 @@ impl FskDemod {
     fn freq_discriminate_into(&mut self, burst: &[Complex32], demod: &mut Vec<f32>) {
         // kf = 0.5 → normalization = 1/(2*pi*0.5) = 1/pi
         const KF_NORM: f32 = std::f32::consts::FRAC_1_PI;
+        const ENV_ALPHA: f32 = 0.1;
+        let max_blank = 6 * self.sps;
+
         for &sample in burst {
-            let product = sample * self.prev_sample.conj();
-            demod.push(fast_atan2(product.im, product.re) * KF_NORM);
+            let mag_sq = sample.norm_sqr();
+            let is_blank = mag_sq < 1e-12
+                || (self.env_sq_ewma > 1e-8
+                    && mag_sq < self.env_sq_ewma * 0.04
+                    && self.blank_run < max_blank);
+            if is_blank {
+                // Hold last valid frequency over short ADC blanking dips and
+                // clear prev_sample so re-lock does not wrap phase across the gap.
+                demod.push(self.last_demod);
+                self.blank_run += 1;
+                self.prev_sample = Complex32::new(0.0, 0.0);
+                continue;
+            }
+
+            if self.blank_run >= max_blank || self.env_sq_ewma == 0.0 {
+                self.env_sq_ewma = mag_sq;
+            } else {
+                self.env_sq_ewma = ENV_ALPHA * mag_sq + (1.0 - ENV_ALPHA) * self.env_sq_ewma;
+            }
+            self.blank_run = 0;
+
+            if self.prev_sample.norm_sqr() < 1e-12 {
+                demod.push(self.last_demod);
+            } else {
+                let product = sample * self.prev_sample.conj();
+                let d = fast_atan2(product.im, product.re) * KF_NORM;
+                self.last_demod = d;
+                demod.push(d);
+            }
             self.prev_sample = sample;
         }
     }
@@ -97,9 +136,15 @@ impl FskDemod {
             return None;
         }
 
+        let max_outliers = (self.median_size() / 16).max(1);
+        let mut outliers = 0usize;
         for &val in &demod[8..end] {
-            if val.abs() > MAX_FREQ_OFFSET {
-                return None;
+            if !val.is_finite() || val.abs() > MAX_FREQ_OFFSET {
+                outliers += 1;
+                if outliers > max_outliers {
+                    return None;
+                }
+                continue;
             }
             if val > 0.0 {
                 self.pos_points.push(val);
@@ -254,7 +299,7 @@ fn fast_atan2(y: f32, x: f32) -> f32 {
 /// `ratio` = target_rate / source_rate (< 1.0 means output is shorter).
 /// For each output sample i, the corresponding source position is i / ratio.
 fn resample_linear(input: &[f32], ratio: f64) -> Vec<f32> {
-    let out_len = (input.len() as f64 * ratio) as usize;
+    let out_len = (input.len() as f64 * ratio).round() as usize;
     let mut output = Vec::with_capacity(out_len);
     let step = 1.0 / ratio; // source samples per output sample
     for i in 0..out_len {
@@ -357,9 +402,64 @@ mod tests {
         let input: Vec<f32> = (0..1000).map(|i| (i as f32 * 0.01).sin()).collect();
         let ratio = 2.0 / 2.0144; // RFNM case
         let output = resample_linear(&input, ratio);
-        let expected_len = (1000.0 * ratio) as usize;
+        let expected_len = (1000.0 * ratio).round() as usize;
         assert_eq!(output.len(), expected_len);
         // First and last samples should be close to input
         assert!((output[0] - input[0]).abs() < 0.01);
+    }
+
+    fn synth_fsk_burst(bits: &[u8], sps: usize, amp: f32) -> Vec<Complex32> {
+        let mut phase = 0.0f32;
+        let dphi = std::f32::consts::PI * 0.5 / sps as f32;
+        let mut out = Vec::with_capacity(bits.len() * sps);
+        for &b in bits {
+            let sign = if b == 1 { 1.0 } else { -1.0 };
+            for _ in 0..sps {
+                phase += sign * dphi;
+                out.push(Complex32::from_polar(amp, phase));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn test_demodulate_blanking_dip() {
+        let bits: Vec<u8> = (0..180).map(|i| ((i * 7 + 3) & 1) as u8).collect();
+        let mut burst = synth_fsk_burst(&bits, 2, 1.0);
+        // Inject a 3-sample zeroed ADC blanking dip in the middle of the burst
+        for s in &mut burst[200..203] {
+            *s = Complex32::new(0.0, 0.0);
+        }
+        let mut demod = FskDemod::new(2);
+        let res = demod
+            .demodulate(&burst)
+            .expect("demodulate should tolerate short blanking dip");
+        // Verify no wild phase-wraparound spike at re-lock
+        for &v in &res.demod {
+            assert!(v.abs() < 2.0, "unexpected demod spike: {}", v);
+        }
+        assert!(res.bits.len() >= 160);
+    }
+
+    #[test]
+    fn test_demodulate_loud_preamble_no_latchup() {
+        let bits: Vec<u8> = (0..200).map(|i| (i & 1) as u8).collect();
+        let mut burst = synth_fsk_burst(&bits, 2, 1.0);
+        // Make the first 16 samples 10x louder to test envelope latch-up recovery
+        for s in &mut burst[..16] {
+            *s *= 10.0;
+        }
+        let mut demod = FskDemod::new(2);
+        let res = demod
+            .demodulate(&burst)
+            .expect("demodulate should recover after loud preamble without latch-up");
+        // Verify tail bits alternate cleanly after blank_run cap expires
+        let tail = &res.bits[res.bits.len() - 40..];
+        let transitions = tail.windows(2).filter(|w| w[0] != w[1]).count();
+        assert!(
+            transitions >= 30,
+            "expected alternating tail bits, got {} transitions",
+            transitions
+        );
     }
 }

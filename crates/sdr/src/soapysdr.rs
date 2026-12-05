@@ -12,11 +12,16 @@ use crate::{SampleBuf, SdrSource};
 // an ABI incompatibility between Rust FFI and the SoapyUHD module that
 // causes segfaults in readStream when setupStream is called via Rust FFI.
 extern "C" {
-    fn soapy_shim_make(args: *const c_char) -> *mut c_void;
+    fn soapy_shim_open_index(
+        index: usize,
+        driver_out: *mut c_char,
+        driver_len: usize,
+    ) -> *mut c_void;
     fn soapy_shim_unmake(dev: *mut c_void);
     fn soapy_shim_set_sample_rate(dev: *mut c_void, rate: c_double) -> c_int;
+    fn soapy_shim_get_sample_rate(dev: *mut c_void) -> c_double;
     fn soapy_shim_set_frequency(dev: *mut c_void, freq: c_double) -> c_int;
-    fn soapy_shim_set_gain(dev: *mut c_void, gain: c_double) -> c_int;
+    fn soapy_shim_set_gain(dev: *mut c_void, gain: c_double, agc: bool) -> c_int;
     fn soapy_shim_set_bandwidth(dev: *mut c_void, bw: c_double) -> c_int;
     fn soapy_shim_setup_stream(dev: *mut c_void, format: *const c_char) -> *mut c_void;
     fn soapy_shim_activate(dev: *mut c_void, stream: *mut c_void) -> c_int;
@@ -85,47 +90,44 @@ fn parse_index(iface: &str) -> Option<usize> {
     }
 }
 
-/// Open a SoapySDR device via the C shim. Returns (dev, stream, use_cs8, mtu, cs16_shift).
+/// Open a SoapySDR device via the C shim.
+/// Returns (dev, stream, use_cs8, mtu, cs16_shift, actual_sample_rate).
 /// cs16_shift is the right-shift amount to convert CS16 samples to i8 range.
 fn open_device(
     index: usize,
     sample_rate: u32,
     center_freq: u64,
     gain: f64,
-) -> Result<(*mut c_void, *mut c_void, bool, usize, u32), String> {
-    // Enumerate to get the driver name for this index
-    const MAX_DEVS: usize = 16;
-    let mut labels = [[0 as c_char; 64]; MAX_DEVS];
-    let mut drivers = [[0 as c_char; 32]; MAX_DEVS];
-    let count =
-        unsafe { soapy_shim_enumerate(labels.as_mut_ptr(), drivers.as_mut_ptr(), MAX_DEVS) };
-
-    if index >= count {
+    agc: bool,
+) -> Result<(*mut c_void, *mut c_void, bool, usize, u32, u32), String> {
+    let mut driver_buf = [0 as c_char; 32];
+    let dev = unsafe { soapy_shim_open_index(index, driver_buf.as_mut_ptr(), driver_buf.len()) };
+    if dev.is_null() {
         return Err(format!(
-            "SoapySDR device index {} not found ({} devices)",
-            index, count
+            "SoapySDR device index {} not found or failed to open",
+            index
         ));
     }
 
     let driver = unsafe {
-        std::ffi::CStr::from_ptr(drivers[index].as_ptr())
+        std::ffi::CStr::from_ptr(driver_buf.as_ptr())
             .to_string_lossy()
             .to_string()
     };
 
-    let args = CString::new(format!("driver={}", driver))
-        .map_err(|e| format!("CString error: {}", e))?;
-    let dev = unsafe { soapy_shim_make(args.as_ptr()) };
-    if dev.is_null() {
-        return Err("SoapySDR make failed".to_string());
-    }
-
     unsafe {
         soapy_shim_set_sample_rate(dev, sample_rate as f64);
         soapy_shim_set_frequency(dev, center_freq as f64);
-        soapy_shim_set_gain(dev, gain);
+        soapy_shim_set_gain(dev, gain, agc);
         soapy_shim_set_bandwidth(dev, sample_rate as f64);
     }
+
+    let queried_rate = unsafe { soapy_shim_get_sample_rate(dev) };
+    let actual_rate = if queried_rate > 0.0 && queried_rate.is_finite() {
+        queried_rate.round() as u32
+    } else {
+        sample_rate
+    };
 
     // Query native full-scale to compute CS16->i8 shift amount.
     // bladeRF SC16_Q11: fullScale=2048, shift=4. USRP int16: fullScale=32768, shift=8.
@@ -164,18 +166,19 @@ fn open_device(
     }
 
     log::info!(
-        "SoapySDR open (index={}, driver={}, {} MHz, {} MS/s, gain={}, {}, mtu={}, fullScale={})",
+        "SoapySDR open (index={}, driver={}, {} MHz, {:.3} MS/s, gain={}, agc={}, {}, mtu={}, fullScale={})",
         index,
         driver,
         center_freq / 1_000_000,
-        sample_rate / 1_000_000,
+        actual_rate as f64 / 1_000_000.0,
         gain,
+        agc,
         if use_cs8 { "CS8" } else { "CS16" },
         mtu,
         full_scale,
     );
 
-    Ok((dev, stream, use_cs8, mtu, cs16_shift))
+    Ok((dev, stream, use_cs8, mtu, cs16_shift, actual_rate))
 }
 
 pub struct SoapySource {
@@ -183,6 +186,7 @@ pub struct SoapySource {
     sample_rate: u32,
     center_freq: u64,
     gain: f64,
+    agc: bool,
     running: Arc<AtomicBool>,
 }
 
@@ -192,6 +196,7 @@ impl SoapySource {
         sample_rate: u32,
         center_freq: u64,
         gain: f64,
+        agc: bool,
     ) -> Result<Self, String> {
         let index = parse_index(iface).ok_or_else(|| {
             format!(
@@ -205,6 +210,7 @@ impl SoapySource {
             sample_rate,
             center_freq,
             gain,
+            agc,
             running: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -218,8 +224,8 @@ impl SdrSource for SoapySource {
     fn start(&mut self, tx: Sender<SampleBuf>) -> Result<(), String> {
         self.running.store(true, Ordering::SeqCst);
 
-        let (dev, stream, use_cs8, mtu, _cs16_shift) =
-            open_device(self.index, self.sample_rate, self.center_freq, self.gain)?;
+        let (dev, stream, use_cs8, mtu, cs16_shift, _actual_rate) =
+            open_device(self.index, self.sample_rate, self.center_freq, self.gain, self.agc)?;
 
         if use_cs8 {
             let mut cs8_buf = vec![0i8; mtu * 2];
@@ -247,6 +253,7 @@ impl SdrSource for SoapySource {
                 }
             }
         } else {
+            let left_shift = 15u32.saturating_sub(cs16_shift + 7);
             let mut cs16_buf = vec![0i16; mtu * 2];
             while self.running.load(Ordering::SeqCst) {
                 let ret = unsafe {
@@ -262,7 +269,14 @@ impl SdrSource for SoapySource {
                 }
 
                 let num_samples = ret as usize;
-                let data = cs16_buf[..num_samples * 2].to_vec();
+                let data = if left_shift == 0 {
+                    cs16_buf[..num_samples * 2].to_vec()
+                } else {
+                    cs16_buf[..num_samples * 2]
+                        .iter()
+                        .map(|&s| ((s as i32) << left_shift).clamp(-32768, 32767) as i16)
+                        .collect()
+                };
 
                 if tx.send(SampleBuf { data, num_samples }).is_err() {
                     break;
@@ -301,6 +315,8 @@ pub struct SoapyHandle {
     mtu: usize,
     cs16_buf: Vec<i16>,
     cs16_shift: u32,
+    agc: bool,
+    actual_sample_rate: u32,
     pub running: Arc<AtomicBool>,
     overflow_count: u64,
 }
@@ -313,12 +329,13 @@ impl SoapyHandle {
         sample_rate: u32,
         center_freq: u64,
         gain: f64,
+        agc: bool,
     ) -> Result<Self, String> {
         let index = parse_index(iface)
             .ok_or_else(|| format!("invalid SoapySDR interface: '{}'", iface))?;
 
-        let (dev, stream, use_cs8, mtu, cs16_shift) =
-            open_device(index, sample_rate, center_freq, gain)?;
+        let (dev, stream, use_cs8, mtu, cs16_shift, actual_sample_rate) =
+            open_device(index, sample_rate, center_freq, gain, agc)?;
 
         let cs16_buf = if !use_cs8 {
             vec![0i16; mtu * 2]
@@ -333,9 +350,15 @@ impl SoapyHandle {
             mtu,
             cs16_buf,
             cs16_shift,
+            agc,
+            actual_sample_rate,
             running: Arc::new(AtomicBool::new(true)),
             overflow_count: 0,
         })
+    }
+
+    pub fn actual_sample_rate(&self) -> u32 {
+        self.actual_sample_rate
     }
 
     pub fn recv_into(&mut self, buf: &mut [i8]) -> usize {
@@ -380,7 +403,7 @@ impl SoapyHandle {
             let n = ret as usize;
             let shift = self.cs16_shift;
             for i in 0..n * 2 {
-                buf[i] = (self.cs16_buf[i] >> shift) as i8;
+                buf[i] = (self.cs16_buf[i] >> shift).clamp(-128, 127) as i8;
             }
             n
         }
@@ -444,7 +467,7 @@ impl SoapyHandle {
             // e.g. USRP int16 (fullScale=32768, log2=15): shift left 0 (already full range)
             let left_shift = 15u32.saturating_sub(self.cs16_shift + 7);
             for i in 0..n * 2 {
-                buf[i] = self.cs16_buf[i] << left_shift;
+                buf[i] = ((self.cs16_buf[i] as i32) << left_shift).clamp(-32768, 32767) as i16;
             }
             n
         }
@@ -452,7 +475,7 @@ impl SoapyHandle {
 
     pub fn set_gain(&self, gain: f64) {
         unsafe {
-            soapy_shim_set_gain(self.dev, gain);
+            soapy_shim_set_gain(self.dev, gain, self.agc);
         }
     }
 

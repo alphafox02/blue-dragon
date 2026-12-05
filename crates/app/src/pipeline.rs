@@ -554,7 +554,7 @@ pub fn run_file(
                                 }
                             }
                         }
-                    } else if is_primary_adv(burst.freq) && burst.samples.len() >= 400 {
+                    } else if is_primary_adv(burst.freq) && burst.samples.len() >= 192 {
                         // FSK demodulation gave up on the start of the burst;
                         // advertising packets can still be inside it.
                         let raw = fsk.fm_discriminate_raw(&burst.samples);
@@ -1913,7 +1913,7 @@ fn demodulate_burst(burst: &bd_dsp::burst::Burst, fsk: &mut FskDemod) -> BurstDe
     let normal_samples = &burst.samples[burst.edr_lead_samples.min(blen)..];
     match fsk.demodulate(normal_samples) {
         Some(r) => BurstDemod::Fsk(r),
-        None if blen >= 1500 || (is_primary_adv(burst.freq) && blen >= 400) => {
+        None if blen >= 1500 || (is_primary_adv(burst.freq) && blen >= 192) => {
             BurstDemod::Raw(Some(fsk.fm_discriminate_raw(&burst.samples)))
         }
         None => BurstDemod::Raw(None),
@@ -2862,6 +2862,8 @@ impl SdrHandle {
             SdrHandle::Vita49(h) => h.sample_rate() as u64,
             #[cfg(feature = "aaronia")]
             SdrHandle::Aaronia(h) => h.actual_sample_rate() as u64,
+            #[cfg(feature = "soapysdr")]
+            SdrHandle::Soapy(h) => h.actual_sample_rate() as u64,
             _ => requested as u64,
         }
     }
@@ -2907,6 +2909,7 @@ fn open_sdr_handle(
     antenna: Option<&str>,
     aaronia_decim: u32,
     sidekiq_agc: bool,
+    soapy_agc: bool,
     sidekiq_dc_corr: bool,
     sidekiq_gpsdo: bool,
     espdr_load: bool,
@@ -2940,7 +2943,7 @@ fn open_sdr_handle(
         #[cfg(feature = "soapysdr")]
         SdrType::SoapySdr => {
             let h = bd_sdr::soapysdr::SoapyHandle::open(
-                iface, sample_rate, center_freq_hz, gain,
+                iface, sample_rate, center_freq_hz, gain, soapy_agc,
             )?;
             Ok(SdrHandle::Soapy(h))
         }
@@ -2996,6 +2999,8 @@ pub struct LiveConfig<'a> {
     pub hackrf_vga: u32,
     /// Sidekiq: use AD9361 AGC instead of the manual gain-index path.
     pub sidekiq_agc: bool,
+    /// SoapySDR: use hardware AGC instead of manual -g gain.
+    pub soapy_agc: bool,
     /// Sidekiq: enable FPGA DC offset correction.
     pub sidekiq_dc_corr: bool,
     /// Sidekiq: enable FPGA-based GPSDO (requires integrated GPS receiver +
@@ -3053,6 +3058,7 @@ pub fn run_live(cfg: LiveConfig<'_>) -> Result<(), String> {
         classic_uaps,
         aaronia_decim,
         sidekiq_agc,
+        soapy_agc,
         sidekiq_dc_corr,
         sidekiq_gpsdo,
         espdr_load,
@@ -3130,7 +3136,7 @@ pub fn run_live(cfg: LiveConfig<'_>) -> Result<(), String> {
         .collect();
 
     // Open SDR early so we can query the actual sample rate for resample ratio.
-    let mut sdr = open_sdr_handle(iface, sample_rate, center_freq_hz, gain, hackrf_lna, hackrf_vga, antenna, aaronia_decim, sidekiq_agc, sidekiq_dc_corr, sidekiq_gpsdo, espdr_load, espdr_image)?;
+    let mut sdr = open_sdr_handle(iface, sample_rate, center_freq_hz, gain, hackrf_lna, hackrf_vga, antenna, aaronia_decim, sidekiq_agc, soapy_agc, sidekiq_dc_corr, sidekiq_gpsdo, espdr_load, espdr_image)?;
     let classic_alias_channels: Arc<[u32]> = sdr.classic_alias_channels().into();
 
     // Compute resample ratio: if actual per-channel rate differs from target
@@ -3138,10 +3144,21 @@ pub fn run_live(cfg: LiveConfig<'_>) -> Result<(), String> {
     // RFNM: 122.88/61 = 2.0144 Msps, ratio = 2.0/2.0144 = 0.99283.
     // Other SDRs: actual == requested, ratio = 1.0 (no resampling).
     let actual_rate = sdr.actual_sample_rate(sample_rate);
+    if actual_rate != sample_rate as u64 {
+        let rel_diff = (actual_rate as f64 - sample_rate as f64).abs() / sample_rate as f64;
+        if rel_diff > 0.02 {
+            log::warn!(
+                "SDR sample rate mismatch: requested {} Hz, actual {} Hz ({:+.2}%)",
+                sample_rate,
+                actual_rate,
+                (actual_rate as f64 - sample_rate as f64) / sample_rate as f64 * 100.0,
+            );
+        }
+    }
     let actual_channel_rate = actual_rate as f64 / (num_channels as f64 / 2.0);
     let target_channel_rate = sps as f64 * 1_000_000.0;
     let resample_ratio = target_channel_rate / actual_channel_rate;
-    if (resample_ratio - 1.0).abs() > 0.001 {
+    if (resample_ratio - 1.0).abs() > 1e-5 {
         eprintln!(
             "FSK: resampling {:.4} → {:.4} Msps/ch (ratio={:.6})",
             actual_channel_rate / 1e6,
@@ -3615,7 +3632,7 @@ pub fn run_live(cfg: LiveConfig<'_>) -> Result<(), String> {
     let sdr_lost = rx_lost.clone();
     let sdr_running = running.clone();
     let sdr_buf_size = max_samps * 2; // i16 elements per recv
-    let sdr_rate = sample_rate;
+    let sdr_rate = actual_rate as u32;
     let track_gaps = sdr.real_time_stream();
 
     let sdr_gain_pending = gain_pending.clone();
@@ -3878,7 +3895,7 @@ fn run_live_gpu_loop(
     let sdr_lost = rx_lost.clone();
     let sdr_running = running.clone();
     let sdr_buf_size = max_samps * 2;
-    let sdr_rate = num_channels as u32 * 1_000_000;
+    let sdr_rate = sdr.actual_sample_rate(num_channels as u32 * 1_000_000) as u32;
     let track_gaps = sdr.real_time_stream();
 
     let sdr_gain_pending = gain_pending;
