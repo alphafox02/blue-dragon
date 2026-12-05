@@ -56,7 +56,7 @@ impl FskDemod {
     }
 
     fn needs_resample(&self) -> bool {
-        (self.resample_ratio - 1.0).abs() > 0.001
+        (self.resample_ratio - 1.0).abs() > 1e-5
     }
 
     /// Reset demodulator state
@@ -254,7 +254,7 @@ fn fast_atan2(y: f32, x: f32) -> f32 {
 /// `ratio` = target_rate / source_rate (< 1.0 means output is shorter).
 /// For each output sample i, the corresponding source position is i / ratio.
 fn resample_linear(input: &[f32], ratio: f64) -> Vec<f32> {
-    let out_len = (input.len() as f64 * ratio) as usize;
+    let out_len = (input.len() as f64 * ratio).round() as usize;
     let mut output = Vec::with_capacity(out_len);
     let step = 1.0 / ratio; // source samples per output sample
     for i in 0..out_len {
@@ -357,7 +357,7 @@ mod tests {
         let input: Vec<f32> = (0..1000).map(|i| (i as f32 * 0.01).sin()).collect();
         let ratio = 2.0 / 2.0144; // RFNM case
         let output = resample_linear(&input, ratio);
-        let expected_len = (1000.0 * ratio) as usize;
+        let expected_len = (1000.0 * ratio).round() as usize;
         assert_eq!(output.len(), expected_len);
         // First and last samples should be close to input
         assert!((output[0] - input[0]).abs() < 0.01);
